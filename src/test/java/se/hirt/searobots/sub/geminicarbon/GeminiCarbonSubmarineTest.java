@@ -69,8 +69,8 @@ class GeminiCarbonSubmarineTest {
 		var report = LeaguePreflight.check(Path.of("src", "main", "java"), GeminiCarbonSubmarine.class.getName(),
 				false);
 		assertTrue(report.passed(), "League preflight check failed: " + report.errors());
-		assertEquals("Gemini Carbon", report.displayName());
-		assertEquals("GC", report.shortName());
+		assertEquals("Gemini Carbon 4", report.displayName());
+		assertEquals("C4", report.shortName());
 	}
 
 	@Test

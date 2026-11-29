@@ -86,12 +86,12 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 
 	@Override
 	public String name() {
-		return "Gemini Carbon";
+		return "Gemini Carbon 4";
 	}
 
 	@Override
 	public String shortName() {
-		return "GC";
+		return "C4";
 	}
 
 	@Override

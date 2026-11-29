@@ -1,6 +1,6 @@
-# Gemini Carbon (`searobots-gemini-carbon4`)
+# Gemini Carbon 4 (`searobots-gemini-carbon4`)
 
-Clean-room autonomous attack submarine (`GeminiCarbonSubmarine`, short name `GC`) and torpedo controller (`GeminiCarbonTorpedo`) built for the [SeaRobots](https://github.com/thegreystone/searobots) AI League.
+Clean-room autonomous attack submarine (`GeminiCarbonSubmarine`, short name `C4`) and torpedo controller (`GeminiCarbonTorpedo`) built for the [SeaRobots](https://github.com/thegreystone/searobots) AI League.
 
 ## Architecture & Tactics
 
