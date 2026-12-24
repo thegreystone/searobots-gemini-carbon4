@@ -18,12 +18,17 @@ import java.util.List;
 final class ThreatTracker {
 
 	private static final double OWN_TORP_MAX_LIFE_SEC = 258.0;
-	private static final double MAX_BLIND_OUTRUN_SEC = 155.0;
+	private static final double MAX_BLIND_OUTRUN_SEC = 225.0;
 
 	static final class OwnTorpedoFlight {
 		final double launchTime;
+		final double launchX;
+		final double launchY;
 		final double targetX;
 		final double targetY;
+		final double searchAnchorX;
+		final double searchAnchorY;
+		final double flightToTargetSec;
 		double predX;
 		double predY;
 		double vx;
@@ -31,30 +36,51 @@ final class ThreatTracker {
 
 		OwnTorpedoFlight(double launchTime, Vec3 pos, double heading, double aimX, double aimY) {
 			this.launchTime = launchTime;
+			this.launchX = pos.x();
+			this.launchY = pos.y();
 			this.targetX = aimX;
 			this.targetY = aimY;
 			this.predX = pos.x();
 			this.predY = pos.y();
-			double brg = Math.hypot(aimX - pos.x(), aimY - pos.y()) > 100.0
-					? NavMath.bearingTo(pos.x(), pos.y(), aimX, aimY) : heading;
-			this.vx = Math.sin(brg) * NavMath.TORPEDO_CRUISE_SPEED;
-			this.vy = Math.cos(brg) * NavMath.TORPEDO_CRUISE_SPEED;
+			double dx = aimX - pos.x();
+			double dy = aimY - pos.y();
+			double d = Math.hypot(dx, dy);
+			double brg = d > 100.0 ? NavMath.bearingTo(pos.x(), pos.y(), aimX, aimY) : heading;
+			double dirX = Math.sin(brg);
+			double dirY = Math.cos(brg);
+			this.searchAnchorX = aimX + dirX * 250.0;
+			this.searchAnchorY = aimY + dirY * 250.0;
+			this.flightToTargetSec = Math.max(8.0, d / NavMath.TORPEDO_CRUISE_SPEED);
+			this.vx = dirX * NavMath.TORPEDO_CRUISE_SPEED;
+			this.vy = dirY * NavMath.TORPEDO_CRUISE_SPEED;
 		}
 
 		void step(double now, double dt) {
-			if (now - launchTime < 1.2) {
+			double age = now - launchTime;
+			if (age < 1.2) {
+				return;
+			}
+			if (age >= flightToTargetSec + 2.0) {
+				// Torpedo has reached target zone and enters downrange search orbit around searchAnchor
+				predX += (searchAnchorX - predX) * Math.min(1.0, 0.25 * dt);
+				predY += (searchAnchorY - predY) * Math.min(1.0, 0.25 * dt);
 				return;
 			}
 			double toTargetX = targetX - predX;
 			double toTargetY = targetY - predY;
 			double dist = Math.hypot(toTargetX, toTargetY);
-			if (dist > 80.0) {
+			if (dist > 70.0) {
 				double desiredBrg = Math.atan2(toTargetX, toTargetY);
 				vx = Math.sin(desiredBrg) * NavMath.TORPEDO_CRUISE_SPEED;
 				vy = Math.cos(desiredBrg) * NavMath.TORPEDO_CRUISE_SPEED;
+				predX += vx * dt;
+				predY += vy * dt;
 			}
-			predX += vx * dt;
-			predY += vy * dt;
+		}
+
+		double searchRadiusAt(double now) {
+			double over = (now - launchTime) - flightToTargetSec;
+			return over <= 0.0 ? 180.0 : Math.min(1180.0, 260.0 + 12.0 * over);
 		}
 	}
 
@@ -131,6 +157,19 @@ final class ThreatTracker {
 		return ownFlights.size();
 	}
 
+	boolean isNearOwnTorpedoSearchZone(double x, double y, double minMargin) {
+		for (OwnTorpedoFlight f : ownFlights) {
+			double age = simTime - f.launchTime;
+			if (age > 12.0 && age <= OWN_TORP_MAX_LIFE_SEC) {
+				if (Math.hypot(x - f.predX, y - f.predY) < minMargin
+						|| Math.hypot(x - f.searchAnchorX, y - f.searchAnchorY) < minMargin) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	boolean needsRangeCheckPing(Vec3 ownPos) {
 		if (!trackingThreat) {
 			return false;
@@ -152,14 +191,15 @@ final class ThreatTracker {
 	private double bestClosingRange(Vec3 ownPos) {
 		EnemyTorpTrack best = selectPrimaryTrack(ownPos);
 		if (best != null && (simTime - best.lastUpdateTime) < 15.0) {
-			return Math.min(best.dist3d(ownPos), kinematicEstRange);
+			return best.dist3d(ownPos);
 		}
 		return kinematicEstRange;
 	}
 
 	ThreatAssessment step(
 		double dt, Vec3 ownPos, double ownHeading, double ownSpeed, boolean clutchEngaged, double commandedThrottle,
-		List<SonarContact> passiveContacts, List<SonarContact> activeReturns, List<ExplosionEvent> explosions) {
+		double knownEnemySubRange, List<SonarContact> passiveContacts, List<SonarContact> activeReturns,
+		List<ExplosionEvent> explosions) {
 		simTime += dt;
 
 		for (OwnTorpedoFlight f : ownFlights) {
@@ -274,7 +314,7 @@ final class ThreatTracker {
 				boolean inBaffles = Math.abs(NavMath.angleDiff(ownHeading, c.bearing())) > Math.toRadians(130.0);
 				double rawRl = c.signalExcess() + ownNlDb + (inBaffles ? 20.0 : 0.0);
 				boolean pingPulse = rawRl > 142.0 || c.signalExcess() > 80.0;
-				if (isLikelyOwnTorpedoPassive(ownPos, c.bearing(), pingPulse)) {
+				if (isLikelyOwnTorpedoPassive(ownPos, c.bearing(), rawRl, pingPulse)) {
 					continue;
 				}
 				double score = pingPulse ? (rawRl - 60.0) : rawRl;
@@ -299,7 +339,9 @@ final class ThreatTracker {
 				sawPingThisTick = true;
 				lastThreatPingTime = simTime;
 				if (!trackingThreat) {
-					kinematicEstRange = Math.pow(10.0, Math.clamp((216.0 - rlWithBaf) / 10.0, 1.85, 3.38));
+					double pingEst = Math.pow(10.0, Math.clamp((216.0 - rlWithBaf) / 10.0, 1.85, 3.45));
+					kinematicEstRange = Double.isFinite(knownEnemySubRange)
+							? Math.max(pingEst, Math.min(3400.0, knownEnemySubRange - 300.0)) : pingEst;
 				}
 			} else if (!inBaffles) {
 				if (!Double.isFinite(smoothedRawRlNoBaffle) || (simTime - lastThreatAudibleTime) > 15.0) {
@@ -331,14 +373,21 @@ final class ThreatTracker {
 					threatStartTime = simTime;
 					if (!pingPulse) {
 						double refRl = Double.isFinite(smoothedRawRlNoBaffle) ? smoothedRawRlNoBaffle : rlWithBaf;
-						kinematicEstRange = Math.pow(10.0, Math.clamp((122.0 - refRl) / 10.0, 2.0, 3.38));
+						// Torpedo SL at 22.6 m/s is ~133.6 dB; use realistic prior anchored by known enemy sub range
+						double passPrior = Math.pow(10.0, Math.clamp((130.0 - refRl) / 10.0, 2.0, 3.50));
+						if (Double.isFinite(knownEnemySubRange) && knownEnemySubRange > 600.0) {
+							kinematicEstRange = Math.clamp(Math.max(passPrior, knownEnemySubRange - 220.0), 350.0,
+									3600.0);
+						} else {
+							kinematicEstRange = passPrior;
+						}
 					}
 				} else if (!pingPulse && !inBaffles && activeTracks.isEmpty()
 						&& Double.isFinite(smoothedRawRlNoBaffle) && ownNlDb < 76.0) {
 					double passRange = Math.pow(10.0,
-							Math.clamp((122.0 - smoothedRawRlNoBaffle) / 10.0, 1.9, 3.38));
+							Math.clamp((130.0 - smoothedRawRlNoBaffle) / 10.0, 1.9, 3.50));
 					if (passRange < kinematicEstRange) {
-						kinematicEstRange = 0.85 * kinematicEstRange + 0.15 * passRange;
+						kinematicEstRange = 0.88 * kinematicEstRange + 0.12 * passRange;
 					}
 				}
 				if (activeTracks.isEmpty()) {
@@ -369,6 +418,9 @@ final class ThreatTracker {
 				clearListenAccumSec += dt;
 			} else if (!threatInBaffles && ownNlDb <= 84.0) {
 				clearListenAccumSec += dt * 0.45;
+			} else if ((simTime - lastThreatAudibleTime) > 38.0 && activeTracks.isEmpty()) {
+				// Do not stay locked in blind baffle outrun forever if no active or passive torpedo has been seen for 38s
+				clearListenAccumSec += dt * 0.35;
 			}
 			if (enemyTorpedoExploded && activeTracks.isEmpty()) {
 				clearListenAccumSec += 2.8;
@@ -383,8 +435,8 @@ final class ThreatTracker {
 		}
 
 		EnemyTorpTrack primary = selectPrimaryTrack(ownPos);
-		// If every active track is far (>480m) AND confirmed receding, clear threat immediately!
-		if (!activeTracks.isEmpty() && primary != null && primary.receding && primary.dist3d(ownPos) > 480.0) {
+		// If every active track is confirmed receding and clear (>360m), drop threat immediately!
+		if (!activeTracks.isEmpty() && primary != null && primary.receding && primary.dist3d(ownPos) > 360.0) {
 			clearCurrentThreat();
 			return ThreatAssessment.NONE;
 		}
@@ -393,22 +445,38 @@ final class ThreatTracker {
 		double useBearing = threatBearing;
 		double useDepth = Double.NaN;
 		boolean justOvershot = false;
+		boolean confirmedCloseActive = false;
+		boolean tailChaseAspect = false;
 
-		if (primary != null && (simTime - primary.lastUpdateTime) < 15.0) {
+		if (primary != null && (simTime - primary.lastUpdateTime) < 14.0) {
 			double propDist = primary.dist3d(ownPos);
-			estRange = primary.receding ? propDist : Math.min(propDist, Math.max(45.0, kinematicEstRange));
+			// Trust measured 3D active sonar torpedo track directly (never clamp down to blind kinematicEstRange!)
+			estRange = propDist;
+			kinematicEstRange = propDist;
 			useBearing = NavMath.bearingTo(ownPos.x(), ownPos.y(), primary.x, primary.y);
 			useDepth = primary.z;
 			justOvershot = primary.receding;
+			tailChaseAspect = Math.abs(NavMath.angleDiff(ownHeading, useBearing)) > Math.toRadians(125.0);
+			// In a tail-chase, turning 98 deg sideways triples closing speed from 7.6 m/s to 23 m/s!
+			// Wait until <=148m (inside torpedo's 190m turn radius), or <=105m if flight >175s (nearly out of fuel).
+			double breakTriggerDist = tailChaseAspect
+					? ((simTime - threatStartTime) > 175.0 ? 105.0 : 148.0) : 225.0;
+			confirmedCloseActive = !justOvershot && (simTime - primary.lastUpdateTime) < 7.5
+					&& propDist <= breakTriggerDist;
 		} else {
 			estRange = kinematicEstRange;
+			tailChaseAspect = Math.abs(NavMath.angleDiff(ownHeading, useBearing)) > Math.toRadians(125.0);
 		}
 
 		boolean recentlyPinging = sawPingThisTick || (simTime - lastThreatPingTime) < 3.0;
-		boolean urgentTerminal = !justOvershot && (estRange <= 255.0
-				|| (activeTracks.isEmpty() && heardThisTick && Double.isFinite(smoothedRawRlNoBaffle)
-						&& smoothedRawRlNoBaffle >= 107.0));
-		boolean matadorSnap = urgentTerminal && estRange <= 165.0;
+		// NEVER trigger 98-deg perpendicular EVADE_BREAK from blind kinematicEstRange alone (which threw away
+		// 15 m/s dead-away fuel-exhaustion outruns 30s early!). Require either a confirmed close 3D active
+		// torpedo track OR very loud >=112.5 dB passive torpedo roar (~170m true range).
+		double passiveBreakDb = (tailChaseAspect && (simTime - threatStartTime) > 175.0) ? 115.5 : 112.5;
+		boolean confirmedClosePassive = activeTracks.isEmpty() && heardThisTick && !sawPingThisTick
+				&& Double.isFinite(smoothedRawRlNoBaffle) && smoothedRawRlNoBaffle >= passiveBreakDb;
+		boolean urgentTerminal = !justOvershot && (confirmedCloseActive || confirmedClosePassive);
+		boolean matadorSnap = urgentTerminal && estRange <= 155.0;
 
 		double urgency = Math.clamp(1.0 - (estRange - 200.0) / 2800.0 + (recentlyPinging ? 0.15 : 0.0), 0.20, 1.0);
 
@@ -545,16 +613,16 @@ final class ThreatTracker {
 		if (c.estimatedSpeed() >= 0.0 && c.estimatedSpeed() < 10.0) {
 			return false; // Spent coasting/sinking weapon
 		}
-		if (c.classification() == SonarContact.Classification.TORPEDO) {
-			return true;
-		}
-		return c.classification() == SonarContact.Classification.UNKNOWN && c.estimatedSpeed() > 16.8;
+		// Only accept genuine TORPEDO classifications (powered torpedoes have bladeRate ~1000 Hz >> 65 Hz
+		// and echo length 5m < 20m, whereas UNKNOWN contacts at 5..8 dB SE have 50% speed noise and
+		// frequently misclassify fast 12-15 m/s enemy submarines as >16.8 m/s phantom torpedoes!).
+		return c.classification() == SonarContact.Classification.TORPEDO;
 	}
 
 	private boolean isLikelyOwnTorpedoActive(Vec3 ownPos, double bearing, double measuredRange) {
 		for (OwnTorpedoFlight f : ownFlights) {
 			double age = simTime - f.launchTime;
-			if (age < 0.0 || age > 65.0) {
+			if (age < 0.0 || age > OWN_TORP_MAX_LIFE_SEC) {
 				continue;
 			}
 			double predDist = Math.hypot(f.predX - ownPos.x(), f.predY - ownPos.y());
@@ -563,38 +631,64 @@ final class ThreatTracker {
 			}
 			double predBrg = NavMath.bearingTo(ownPos.x(), ownPos.y(), f.predX, f.predY);
 			double brgErr = Math.abs(NavMath.angleDiff(predBrg, bearing));
-			double allowedAngle = age < 8.0 ? Math.toRadians(45.0) : Math.toRadians(20.0);
-			if (brgErr <= allowedAngle && Math.abs(measuredRange - predDist) <= Math.max(120.0, predDist * 0.18)) {
-				return true;
+			if (age < 18.0) {
+				double allowedAngle = age < 8.0 ? Math.toRadians(45.0) : Math.toRadians(22.0);
+				if (brgErr <= allowedAngle && Math.abs(measuredRange - predDist) <= Math.max(125.0, predDist * 0.20)) {
+					return true;
+				}
+			} else if (measuredRange > 750.0) {
+				// Downrange own torpedo in transit or search orbit (receding multi-ping check handles mid-range crossings)
+				double searchRad = f.searchRadiusAt(simTime);
+				double rx = ownPos.x() + measuredRange * Math.sin(bearing);
+				double ry = ownPos.y() + measuredRange * Math.cos(bearing);
+				if (Math.hypot(rx - f.predX, ry - f.predY) <= searchRad + 160.0 && age <= f.flightToTargetSec + 6.0) {
+					return true;
+				}
 			}
 		}
 		return false;
 	}
 
-	private boolean isLikelyOwnTorpedoPassive(Vec3 ownPos, double bearing, boolean pingPulse) {
+	private boolean isLikelyOwnTorpedoPassive(Vec3 ownPos, double bearing, double rlWithBaf, boolean pingPulse) {
 		for (OwnTorpedoFlight f : ownFlights) {
 			double age = simTime - f.launchTime;
-			if (age < 0.0 || age > 30.0) {
+			if (age < 0.0 || age > OWN_TORP_MAX_LIFE_SEC) {
 				continue;
 			}
-			if (pingPulse && age < 14.0) {
-				continue;
+			if (pingPulse && age < 10.5) {
+				continue; // Our own torpedoes stay silent for at least the first ~12-14.5s after launch
 			}
-			if (pingPulse && age > 22.0) {
-				continue;
-			}
-			if (!pingPulse && age > 18.5 && receivedDbTrend > 0.12) {
-				continue;
-			}
-			double predDist = Math.hypot(f.predX - ownPos.x(), f.predY - ownPos.y());
-			if (predDist < 25.0) {
+			double predDist = Math.max(30.0, Math.hypot(f.predX - ownPos.x(), f.predY - ownPos.y()));
+			if (predDist < 35.0 && age < 6.0) {
 				return true;
 			}
+			double searchRad = f.searchRadiusAt(simTime);
 			double predBrg = NavMath.bearingTo(ownPos.x(), ownPos.y(), f.predX, f.predY);
 			double brgErr = Math.abs(NavMath.angleDiff(predBrg, bearing));
-			double allowedAngle = age < 7.5 ? Math.toRadians(46.0) : Math.toRadians(19.0);
-			if (brgErr <= allowedAngle) {
-				return true;
+			double allowedAngle = age < 8.0 ? Math.toRadians(48.0)
+					: Math.min(Math.toRadians(54.0), Math.atan2(searchRad + 170.0, predDist) + Math.toRadians(12.0));
+			if (brgErr > allowedAngle) {
+				continue;
+			}
+
+			// Compare received acoustic level against the closest plausible locus of our own downrange torpedo:
+			// Our torpedo pings 220 dB at 1 Hz for its entire 240s flight! Only reject own-torpedo match if
+			// received dB is way louder (> +6.5 dB, i.e., < 50% range) than our own torpedo could possibly be!
+			double minPossibleOwnDist = Math.max(45.0, predDist - searchRad - 180.0);
+			double freeSpaceTl = 20.0 * Math.log10(minPossibleOwnDist) + 0.001 * minPossibleOwnDist;
+			if (pingPulse) {
+				double maxExpectedOwnPingRl = 220.0 - freeSpaceTl + 6.5;
+				if (rlWithBaf <= maxExpectedOwnPingRl) {
+					return true;
+				}
+			} else {
+				if (age < 15.0) {
+					return true;
+				}
+				double maxExpectedOwnScrewRl = 134.5 - freeSpaceTl + 5.0;
+				if (rlWithBaf <= maxExpectedOwnScrewRl && receivedDbTrend <= 0.16) {
+					return true;
+				}
 			}
 		}
 		return false;

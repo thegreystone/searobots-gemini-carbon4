@@ -63,6 +63,7 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 	// Search & engagement parameters
 	private double searchSign = 1.0;
 	private double silentAcquireRange = DEFAULT_ACQUIRE_RANGE;
+	private double configuredCpaLimit = 19.5;
 	private double flightTime;
 	private double searchElapsed;
 	private double searchCenterX;
@@ -135,6 +136,12 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 					silentAcquireRange = acq;
 				}
 			}
+			if (parts.length >= 14) {
+				double cpa = Double.parseDouble(parts[13].trim());
+				if (Double.isFinite(cpa) && cpa >= 8.0 && cpa <= 42.0) {
+					configuredCpaLimit = cpa;
+				}
+			}
 		} catch (NumberFormatException ignored) {
 			estX = launchPos.x() + Math.sin(launchHeading) * 2500.0;
 			estY = launchPos.y() + Math.cos(launchHeading) * 2500.0;
@@ -151,12 +158,12 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 		Vec3 pos = pose.position();
 		double speed = input.speed();
 
-		// Predicted own-submarine safety bubble (grows realistically up to 1550m so searching
-		// torpedoes NEVER lock onto our own submarine 90-150s later!)
-		double ownEffTime = flightTime < 30.0 ? flightTime : (30.0 + (flightTime - 30.0) * 0.40);
+		// Predicted own-submarine safety bubble: cap linear ownVx/ownVy drift at 28s because our sub
+		// scoots laterally after salvo release rather than continuing straight along launch vector forever!
+		double ownEffTime = Math.min(flightTime, 28.0);
 		double ownPredX = ownStartX + ownVx * ownEffTime;
 		double ownPredY = ownStartY + ownVy * ownEffTime;
-		double ownExclRadius = Math.min(1550.0, 160.0 + 10.5 * flightTime);
+		double ownExclRadius = Math.min(1350.0, 180.0 + 9.0 * flightTime);
 
 		// Propagate target state
 		if (hasMissionTarget || hasActiveLock) {
@@ -295,7 +302,7 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 
 		if (hasActiveLock && timeSinceActive > 0.03 && timeSinceActive < 1.35 && distFromOwn > 320.0
 				&& flightTime > 4.0) {
-			double cpaLimit = input.fuelRemaining() < 6.0 ? 28.0 : 19.5;
+			double cpaLimit = input.fuelRemaining() < 6.0 ? Math.max(configuredCpaLimit, 32.0) : configuredCpaLimit;
 			Vec3 gVel = input.groundVelocity();
 			double relDot = (bowX - estX) * (gVel.x() - estVx) + (bowY - estY) * (gVel.y() - estVy)
 					+ (bowZ - estZ) * (gVel.z() - estVz);
@@ -368,7 +375,7 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 		boolean closeTerminal = hasActiveLock && timeSinceActive < 2.5 && aimHorizDist < 170.0;
 		double clearance = closeTerminal ? TERMINAL_FLOOR_CLEARANCE : TRANSIT_FLOOR_CLEARANCE;
 
-		desiredGroundBrg = skirtSteepOrShallowTerrain(pos, desiredGroundBrg, aimHorizDist, clearance);
+		desiredGroundBrg = skirtSteepOrShallowTerrain(pos, desiredGroundBrg, aimHorizDist, aimZ, clearance);
 		if (battleArea != null && battleArea.distanceToBoundary(pos.x(), pos.y()) < 280.0) {
 			desiredGroundBrg = NavMath.bearingTo(pos.x(), pos.y(), 0.0, 0.0);
 		}
@@ -428,19 +435,24 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 	private boolean isInsideOwnExclusion(double cx, double cy, double ownPredX, double ownPredY, double ownExclR) {
 		double dOwn = Math.hypot(cx - ownPredX, cy - ownPredY);
 		// Unconditional close-in safety bubble around own predicted submarine locus (zero self-hits ever!)
-		if (dOwn < 300.0) {
+		if (dOwn < 320.0) {
 			return true;
 		}
 		double dOwnStart = Math.hypot(cx - ownStartX, cy - ownStartY);
 		double dInitTarget = Math.hypot(cx - initTargetX, cy - initTargetY);
-		if (hasMissionTarget && dOwnStart < (115.0 + 15.6 * flightTime)
-				&& dInitTarget > (330.0 + 16.2 * flightTime)) {
+		// During the first 40s of an aggressive close-in shot, never exclude the actual enemy near initTarget
+		// as long as it is >320m outside our own submarine bubble!
+		if (hasMissionTarget && flightTime < 40.0 && dInitTarget < 340.0 && dOwnStart > 280.0) {
+			return false;
+		}
+		if (hasMissionTarget && dOwnStart < (120.0 + 14.5 * Math.min(flightTime, 55.0))
+				&& dInitTarget > (330.0 + 15.0 * Math.min(flightTime, 55.0))) {
 			return true;
 		}
 		if (dOwn >= ownExclR) {
 			return false;
 		}
-		return dInitTarget > dOwn * 0.98;
+		return dInitTarget > dOwn * 0.96;
 	}
 
 	private SonarContact selectBestActiveTarget(
@@ -516,15 +528,20 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 	}
 
 	/**
-	 * Skirts horizontally around islands, reefs (&gt; -28m), AND steep cliff faces (&gt; 23&deg; climb
-	 * slope) out to 620m ahead.
+	 * Skirts horizontally around islands, reefs, AND steep cliff faces (&gt; 23&deg; climb slope)
+	 * out to 620m ahead, while allowing locked terminal approaches onto shallow-water targets (e.g.
+	 * enemy subs hugging -15m..-22m shorelines) as long as water depth clears {@code aimZ}!
 	 */
-	private double skirtSteepOrShallowTerrain(Vec3 pos, double desiredBearing, double distToTarget, double clearance) {
-		if (terrain == null || distToTarget < 110.0) {
+	private double skirtSteepOrShallowTerrain(
+		Vec3 pos, double desiredBearing, double distToTarget, double aimZ, double clearance) {
+		if (terrain == null || distToTarget < 85.0) {
 			return desiredBearing;
 		}
+		boolean lockedShallowApproach = hasActiveLock && distToTarget < 620.0;
+		double maxAllowedFloor = lockedShallowApproach
+				? Math.min(-5.0, Math.max(pos.z(), aimZ) - TERMINAL_FLOOR_CLEARANCE) : -24.0;
 		double maxAhead = Math.min(620.0, distToTarget * 0.90);
-		if (!isCorridorBlockedOrTooSteep(pos, desiredBearing, maxAhead, clearance)) {
+		if (!isCorridorBlockedOrTooSteep(pos, desiredBearing, maxAhead, clearance, maxAllowedFloor)) {
 			return desiredBearing;
 		}
 
@@ -548,8 +565,8 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 				}
 			}
 			double score = -Math.abs(deg) * 0.55;
-			if (worstFloor > -24.0) {
-				score -= 900.0 + (worstFloor + 24.0) * 18.0;
+			if (worstFloor > maxAllowedFloor) {
+				score -= 900.0 + (worstFloor - maxAllowedFloor) * 22.0;
 			}
 			if (maxSlope > 0.42) {
 				score -= (maxSlope - 0.42) * 800.0;
@@ -563,12 +580,13 @@ public final class GeminiCarbonTorpedo implements TorpedoController {
 		return bestBrg;
 	}
 
-	private boolean isCorridorBlockedOrTooSteep(Vec3 pos, double brg, double maxAhead, double clearance) {
+	private boolean isCorridorBlockedOrTooSteep(
+		Vec3 pos, double brg, double maxAhead, double clearance, double maxAllowedFloor) {
 		double sinB = Math.sin(brg);
 		double cosB = Math.cos(brg);
 		for (double d = 55.0; d <= maxAhead; d += 65.0) {
 			double f = terrain.elevationAt(pos.x() + sinB * d, pos.y() + cosB * d);
-			if (f > -24.0) {
+			if (f > maxAllowedFloor) {
 				return true;
 			}
 			if (((f + clearance) - pos.z()) / d > 0.44) {
