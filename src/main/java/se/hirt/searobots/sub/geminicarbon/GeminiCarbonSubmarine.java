@@ -258,7 +258,7 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 
 			if (!threat.urgentTerminal() && tracker.hasPositionFix() && (holdForSalvo2 || hasReliableFix)
 					&& input.self().torpedoesRemaining() > 0 && (holdForSalvo2 || canSnapCounter)
-					&& (holdForSalvo2 || isInterceptFeasible(pos, input.self().torpedoesRemaining()))
+					&& (holdForSalvo2 || isInterceptFeasible(pos, input.self().torpedoesRemaining(), hp))
 					&& tracker.positionSigma() < (holdForSalvo2 ? 300.0 : 225.0)) {
 				double brgToEnemy = computeLeadBearing(pos);
 				double allowedTurn = longSnap ? Math.toRadians(34.0)
@@ -429,7 +429,7 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 		boolean ammoAllowsSalvo = torpsLeft > 0 && (salvoStage == 1
 				|| (simTime >= nextSalvoReadyTime && ownInFlight < maxSimultaneousOwn
 						&& (torpsLeft > 2 || dist <= 2150.0 || enemyWounded || isEndgame(tick))));
-		boolean interceptOk = isInterceptFeasible(pos, torpsLeft);
+		boolean interceptOk = isInterceptFeasible(pos, torpsLeft, input.self().hp());
 		boolean solutionReadyToShoot = ammoAllowsSalvo && hasReliableRangeFix && corridorClear && dist >= 165.0
 				&& interceptOk && sigma <= (salvoStage == 1 || enemyWounded ? 255.0 : 195.0)
 				&& tracker.secondsSinceContact() < 15.0;
@@ -503,7 +503,7 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 		return new CombatPlan(routeBrg, huntDepth, pg.targetSpeed, pg.engageClutch);
 	}
 
-	private boolean isInterceptFeasible(Vec3 ownPos, int torpsLeft) {
+	private boolean isInterceptFeasible(Vec3 ownPos, int torpsLeft, int ownHp) {
 		double dx = tracker.x() - ownPos.x();
 		double dy = tracker.y() - ownPos.y();
 		double dz = tracker.z() - ownPos.z();
@@ -527,33 +527,44 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 		double radialVel = (dx * tracker.vx() + dy * tracker.vy()) / dist;
 		double enemySpd = tracker.speed();
 		// A wounded enemy (<50 HP after Shot #1) has its max thrust crippled to ~8.3 m/s and can NEVER outrun
-		// a follow-up torpedo even out to 3,200m!
+		// a follow-up torpedo even out to 3,800m!
 		if (tracker.confirmedHitsOnEnemy() > 0) {
-			if (dist > 3200.0) {
+			if (dist > 3800.0) {
 				return false;
 			}
 			double tWounded = NavMath.solveInterceptTime(dx, dy, dz, tracker.vx(), tracker.vy(), tracker.vz(),
 					NavMath.TORPEDO_CRUISE_SPEED);
-			return tWounded <= 168.0;
+			return tWounded <= 186.0;
 		}
-		// Against fast opponents (>8.5 m/s) in open water, shots beyond ~2680m (unless strongly closing)
-		// can be outrun at 15 m/s before 240s torpedo fuel expires.
+		// If WE are wounded (<680 HP -> crippled max speed <=10.5 m/s), do NOT allow long-range opponents to kite
+		// us from 3,200..3,550m while we hold 8/8 unfired torpedoes!
+		if (ownHp < 680 && torpsLeft >= 3) {
+			if (dist > 3520.0) {
+				return false;
+			}
+			double tSelfHurt = NavMath.solveInterceptTime(dx, dy, dz, tracker.vx(), tracker.vy(), tracker.vz(),
+					NavMath.TORPEDO_CRUISE_SPEED);
+			return tSelfHurt <= 172.0;
+		}
+		// Against slow/stalking opponents (<=6.8 m/s, not fleeing), engage out to 3,250m so 3,500m snipers
+		// (like house gemini) cannot shoot-and-scoot uncontested; against fast (>8.5 m/s) open-water sprinters,
+		// hold until 2,680m.
 		double openWaterMax;
 		if (torpsLeft >= 6) {
-			openWaterMax = radialVel < -3.0 ? 2980.0
-					: (radialVel <= 2.0 ? (enemySpd > 8.5 ? 2680.0 : 2920.0) : 2380.0);
+			openWaterMax = radialVel < -3.0 ? 3150.0
+					: (radialVel <= 1.2 ? (enemySpd <= 6.8 ? 3260.0 : (enemySpd > 8.8 ? 2700.0 : 2960.0)) : 2420.0);
 		} else {
 			openWaterMax = radialVel > 3.5 ? 2280.0
-					: (radialVel < -3.0 ? 2820.0 : (enemySpd > 8.5 ? 2550.0 : 2720.0));
+					: (radialVel < -3.0 ? 2900.0 : (enemySpd <= 6.8 ? 2980.0 : (enemySpd > 8.8 ? 2560.0 : 2760.0)));
 		}
-		double maxDist = torpsLeft >= 4 ? (enemyPinned ? Math.max(openWaterMax, 3050.0) : openWaterMax)
-				: (torpsLeft >= 2 ? (enemyPinned ? 2680.0 : 2450.0) : 2250.0);
+		double maxDist = torpsLeft >= 4 ? (enemyPinned ? Math.max(openWaterMax, 3150.0) : openWaterMax)
+				: (torpsLeft >= 2 ? (enemyPinned ? 2720.0 : 2480.0) : 2280.0);
 		if (dist > maxDist) {
 			return false;
 		}
 		double tIntercept = NavMath.solveInterceptTime(dx, dy, dz, tracker.vx(), tracker.vy(), tracker.vz(),
 				NavMath.TORPEDO_CRUISE_SPEED);
-		double maxT = torpsLeft >= 6 ? 142.0 : (torpsLeft >= 4 ? 134.0 : 122.0);
+		double maxT = torpsLeft >= 6 ? 156.0 : (torpsLeft >= 4 ? 142.0 : 126.0);
 		return tIntercept <= maxT;
 	}
 
@@ -612,12 +623,12 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 		}
 
 		// Asymmetric Hammer & Executioner warhead fusing (blast-deconflicted at >=140m / 6.2s in 0.1.5):
-		// Shot #1 ("Hammer") uses 5.0m min fuse for ~975 HP crippling strike (+ 19.5m true-CPA salvage).
-		// Shot #2 ("Executioner") or wounded-target finisher uses 18.5m fuse (~480 HP direct, + 33.0m CPA
-		// salvage = 138+ HP!) guaranteeing 100% lethality against 12..28 HP wounded survivors!
+		// Shot #1 ("Hammer") uses 5.0m min fuse for ~975 HP crippling strike (+ 22.0m true-CPA salvage = 376+ HP).
+		// Shot #2 ("Executioner") or wounded-target finisher uses 18.5m fuse (~480 HP direct, + 40.5m CPA
+		// salvage = 43..138+ HP!) guaranteeing 100% lethality against 12..28 HP wounded survivors!
 		boolean executionerWarhead = salvoStage == 1 || tracker.confirmedHitsOnEnemy() > 0;
 		double rawFuse = executionerWarhead ? 18.5 : 5.0;
-		double cpaSalvageLimit = executionerWarhead ? 33.0 : 19.5;
+		double cpaSalvageLimit = executionerWarhead ? 40.5 : 22.0;
 		double fuseRadius = config != null ? Math.clamp(rawFuse, config.minFuseRadius(), config.maxFuseRadius())
 				: rawFuse;
 
@@ -924,6 +935,11 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 			if (arc.worstClimbSlope > 0.28) {
 				score -= (arc.worstClimbSlope - 0.28) * 3200.0;
 			}
+			double endX = pos.x() + Math.sin(cand) * 900.0;
+			double endY = pos.y() + Math.cos(cand) * 900.0;
+			if (threatTracker.isNearOwnTorpedoSearchZone(endX, endY, 1050.0)) {
+				score -= 8500.0;
+			}
 
 			if (score > bestScore) {
 				bestScore = score;
@@ -959,6 +975,9 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 		if (terrain != null) {
 			double x = pos.x() + Math.sin(candBrg) * 900.0;
 			double y = pos.y() + Math.cos(candBrg) * 900.0;
+			if (threatTracker.isNearOwnTorpedoSearchZone(x, y, 1050.0)) {
+				score -= 7500.0;
+			}
 			double threatOriginX = pos.x() + Math.sin(threatBrg) * 1400.0;
 			double threatOriginY = pos.y() + Math.cos(threatBrg) * 1400.0;
 			double occl = NavMath.terrainOcclusionDb(terrain, new Vec3(x, y, -200.0),
@@ -1293,26 +1312,26 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 				desArc = traceTurnArc(pos, pose.heading(), speed, heading, lookahead);
 			}
 
-			// Relative keel-clearance speed brake & island beach emergency astern:
-			// Prevents codex-g04 15 m/s impact into -64m submerged reefs when our sub is at -54m!
+			// Emergency speed brake ONLY for true shallow surface islands/beaches (> -44m) that cannot be
+			// climbed over because of the ocean surface ceiling! Over -50m..-200m ridges, maintain FULL 15 m/s
+			// outrun speed and hydrodynamic stern-plane lift while climbing to EMERGENCY_SHOAL_SURFACE_Z (-20m)!
 			double bowImminentFloor = -600.0;
 			if (terrain != null) {
 				double sinH = Math.sin(pose.heading());
 				double cosH = Math.cos(pose.heading());
-				for (double d = 18.0; d <= 185.0; d += 27.0) {
+				for (double d = 18.0; d <= 175.0; d += 26.0) {
 					bowImminentFloor = Math.max(bowImminentFloor,
 							terrain.elevationAt(pos.x() + sinH * d, pos.y() + cosH * d));
 				}
 			}
 			double hereFloor = terrain != null ? terrain.elevationAt(pos.x(), pos.y()) : -600.0;
 			double bowClearance = pos.z() - bowImminentFloor;
-			double nearArcClearance = pos.z() - actArc.nearFloor;
-			if ((bowImminentFloor > -24.0 && bowClearance < 16.0) || (pos.z() > -22.0 && hereFloor > -36.0)) {
+			if ((bowImminentFloor > -22.0 && bowClearance < 15.0) || (pos.z() > -22.0 && hereFloor > -34.0)) {
 				clutch = true;
 				spd = -3.0;
-			} else if (bowClearance < 26.0 || nearArcClearance < 24.0 || actArc.nearFloor > -52.0) {
+			} else if ((bowImminentFloor > -44.0 && bowClearance < 22.0) || actArc.nearFloor > -42.0) {
 				clutch = true;
-				spd = Math.min(spd, 5.6);
+				spd = Math.min(spd, 6.0);
 			}
 		}
 
@@ -1332,21 +1351,21 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 
 		double safeFloorCeiling = shallowestFloor + minClearance;
 		// Stay <= -53m in open water (zero surface noise penalty!), but allow climbing to -20m over shallow
-		// submerged reefs (shallowestFloor > -118m) so we maintain 44m+ keel clearance over -64m shoals!
-		double effectiveCeilingZ = shallowestFloor > -118.0 ? EMERGENCY_SHOAL_SURFACE_Z : MIN_SURFACE_Z;
+		// submerged reefs (shallowestFloor > -125m) so we maintain 44m+ keel clearance over -64m shoals!
+		double effectiveCeilingZ = shallowestFloor > -125.0 ? EMERGENCY_SHOAL_SURFACE_Z : MIN_SURFACE_Z;
 		depth = Math.clamp(Math.max(depth, safeFloorCeiling), maxSafeDepth, effectiveCeilingZ);
 
 		// Gentle bottom-keel ballast assist right above shallow seabed (never full 1.0 blow -> 0m broach!)
 		double localClearance = pos.z() - localFloor;
 		double nearClearance = pos.z() - Math.max(localFloor, actArc.nearFloor);
-		if (localClearance < 34.0 || nearClearance < 28.0) {
-			ballast = pos.z() < -35.0 ? 0.76 : 0.54;
+		if (localClearance < 36.0 || nearClearance < 30.0) {
+			ballast = pos.z() < -32.0 ? 0.78 : 0.54;
 			clutch = true;
 			depth = Math.max(depth, effectiveCeilingZ);
-			if (localClearance < 20.0 && localFloor > -65.0) {
-				spd = Math.min(spd, 6.0);
+			if (localClearance < 18.0 && localFloor > -44.0) {
+				spd = Math.min(spd, 6.2);
 			}
-		} else if (pos.z() > -42.0 && shallowestFloor <= -118.0 && ballast > 0.48) {
+		} else if (pos.z() > -42.0 && shallowestFloor <= -125.0 && ballast > 0.48) {
 			ballast = 0.42;
 		}
 
@@ -1385,10 +1404,12 @@ public class GeminiCarbonSubmarine implements SubmarineController {
 		double vz = input.groundVelocity().z();
 		double predZ = pose.position().z() + vz * 9.5;
 		double depthError = desiredDepth - predZ;
-		boolean urgentShoalClimb = desiredDepth > pose.position().z() + 12.0 && desiredDepth >= -40.0;
+		double localFlr = terrain != null ? terrain.elevationAt(pose.position().x(), pose.position().y()) : -600.0;
+		boolean urgentShoalClimb = desiredDepth > pose.position().z() + 10.0
+				&& (desiredDepth >= -45.0 || (pose.position().z() - localFlr) < 52.0);
 		double maxPitchAngle = (urgentShoalClimb || Math.abs(desiredDepth - pose.position().z()) > 70.0)
-				? Math.toRadians(22.0) : Math.toRadians(13.0);
-		double pitchDivisor = urgentShoalClimb ? 75.0 : 130.0;
+				? Math.toRadians(23.0) : Math.toRadians(13.0);
+		double pitchDivisor = urgentShoalClimb ? 68.0 : 130.0;
 		double desiredPitch = Math.clamp(depthError / pitchDivisor, -maxPitchAngle, maxPitchAngle);
 		double pitchRate = input.self().velocity().angular().y();
 		double predPitch = pose.pitch() + pitchRate * 7.2;

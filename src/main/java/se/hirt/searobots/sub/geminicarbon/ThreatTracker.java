@@ -129,6 +129,7 @@ final class ThreatTracker {
 
 	private final List<OwnTorpedoFlight> ownFlights = new ArrayList<>(8);
 	private final List<EnemyTorpTrack> activeTracks = new ArrayList<>(6);
+	private final boolean[] claimedOwnContact = new boolean[32];
 	private double simTime;
 
 	private boolean trackingThreat;
@@ -247,12 +248,15 @@ final class ThreatTracker {
 		boolean heardThisTick = false;
 		boolean sawPingThisTick = false;
 
-		// 1. Process ALL active sonar TORPEDO returns into individual 3D tracks!
+		// 1. Process ALL active sonar TORPEDO returns into individual 3D tracks (1-to-1 own-torpedo claim)!
 		if (activeReturns != null && !activeReturns.isEmpty()) {
 			lastActivePingScanTime = simTime;
+			claimOwnTorpedoesActive(ownPos, activeReturns);
 			boolean sawAnyEnemyTorp = false;
-			for (SonarContact c : activeReturns) {
-				if (!isTorpedoContact(c) || isLikelyOwnTorpedoActive(ownPos, c.bearing(), c.range())) {
+			int nAct = activeReturns.size();
+			for (int i = 0; i < nAct; i++) {
+				SonarContact c = activeReturns.get(i);
+				if (!isTorpedoContact(c) || (i < claimedOwnContact.length && claimedOwnContact[i])) {
 					continue;
 				}
 				// Ignore spent/coasting out-of-fuel torpedoes (< 10.5 m/s active speed estimate) beyond 90m!
@@ -299,12 +303,16 @@ final class ThreatTracker {
 			}
 		}
 
-		// 2. Inspect passive TORPEDO contacts
+		// 2. Inspect passive TORPEDO contacts (1-to-1 greedy bipartite claim per OwnTorpedoFlight so a 3rd
+		// enemy counter-torpedo along the same bearing is exposed on TICK 1 instead of masked!)
 		SonarContact bestPassiveTorp = null;
 		double bestPassiveScore = Double.NEGATIVE_INFINITY;
-		if (passiveContacts != null) {
-			for (SonarContact c : passiveContacts) {
-				if (!isTorpedoContact(c)) {
+		if (passiveContacts != null && !passiveContacts.isEmpty()) {
+			claimOwnTorpedoesPassive(ownPos, ownHeading, ownNlDb, passiveContacts);
+			int nPass = passiveContacts.size();
+			for (int i = 0; i < nPass; i++) {
+				SonarContact c = passiveContacts.get(i);
+				if (!isTorpedoContact(c) || (i < claimedOwnContact.length && claimedOwnContact[i])) {
 					continue;
 				}
 				// Ignore spent coasting windmilling torpedoes (< 11.5 m/s passive speed estimate)
@@ -314,9 +322,6 @@ final class ThreatTracker {
 				boolean inBaffles = Math.abs(NavMath.angleDiff(ownHeading, c.bearing())) > Math.toRadians(130.0);
 				double rawRl = c.signalExcess() + ownNlDb + (inBaffles ? 20.0 : 0.0);
 				boolean pingPulse = rawRl > 142.0 || c.signalExcess() > 80.0;
-				if (isLikelyOwnTorpedoPassive(ownPos, c.bearing(), rawRl, pingPulse)) {
-					continue;
-				}
 				double score = pingPulse ? (rawRl - 60.0) : rawRl;
 				if (trackingThreat && (simTime - lastThreatAudibleTime) < 12.0) {
 					score -= Math.toDegrees(Math.abs(NavMath.angleDiff(threatBearing, c.bearing()))) * 0.18;
@@ -619,79 +624,126 @@ final class ThreatTracker {
 		return c.classification() == SonarContact.Classification.TORPEDO;
 	}
 
-	private boolean isLikelyOwnTorpedoActive(Vec3 ownPos, double bearing, double measuredRange) {
+	private void claimOwnTorpedoesActive(Vec3 ownPos, List<SonarContact> activeReturns) {
+		int limit = Math.min(activeReturns.size(), claimedOwnContact.length);
+		for (int i = 0; i < limit; i++) {
+			claimedOwnContact[i] = false;
+		}
 		for (OwnTorpedoFlight f : ownFlights) {
 			double age = simTime - f.launchTime;
 			if (age < 0.0 || age > OWN_TORP_MAX_LIFE_SEC) {
 				continue;
 			}
 			double predDist = Math.hypot(f.predX - ownPos.x(), f.predY - ownPos.y());
-			if (predDist < 25.0 && measuredRange < 80.0) {
-				return true;
-			}
 			double predBrg = NavMath.bearingTo(ownPos.x(), ownPos.y(), f.predX, f.predY);
-			double brgErr = Math.abs(NavMath.angleDiff(predBrg, bearing));
-			if (age < 18.0) {
-				double allowedAngle = age < 8.0 ? Math.toRadians(45.0) : Math.toRadians(22.0);
-				if (brgErr <= allowedAngle && Math.abs(measuredRange - predDist) <= Math.max(125.0, predDist * 0.20)) {
-					return true;
+			double searchRad = f.searchRadiusAt(simTime);
+
+			int bestIdx = -1;
+			double bestErr = Double.POSITIVE_INFINITY;
+			for (int i = 0; i < limit; i++) {
+				if (claimedOwnContact[i]) {
+					continue;
 				}
-			} else if (measuredRange > 750.0) {
-				// Downrange own torpedo in transit or search orbit (receding multi-ping check handles mid-range crossings)
-				double searchRad = f.searchRadiusAt(simTime);
-				double rx = ownPos.x() + measuredRange * Math.sin(bearing);
-				double ry = ownPos.y() + measuredRange * Math.cos(bearing);
-				if (Math.hypot(rx - f.predX, ry - f.predY) <= searchRad + 160.0 && age <= f.flightToTargetSec + 6.0) {
-					return true;
+				SonarContact c = activeReturns.get(i);
+				if (!isTorpedoContact(c)) {
+					continue;
 				}
+				double measuredRange = c.range();
+				if (predDist < 25.0 && measuredRange < 80.0) {
+					bestIdx = i;
+					break;
+				}
+				double brgErr = Math.abs(NavMath.angleDiff(predBrg, c.bearing()));
+				boolean plausible = false;
+				double distErr = Math.abs(measuredRange - predDist);
+				if (age < 18.0) {
+					double allowedAngle = age < 8.0 ? Math.toRadians(45.0) : Math.toRadians(22.0);
+					plausible = brgErr <= allowedAngle && distErr <= Math.max(125.0, predDist * 0.20);
+				} else if (measuredRange > 750.0 && age <= f.flightToTargetSec + 8.0) {
+					double rx = ownPos.x() + measuredRange * Math.sin(c.bearing());
+					double ry = ownPos.y() + measuredRange * Math.cos(c.bearing());
+					distErr = Math.hypot(rx - f.predX, ry - f.predY);
+					plausible = distErr <= searchRad + 160.0;
+				}
+				if (plausible) {
+					double err = distErr + Math.toDegrees(brgErr) * 6.0;
+					if (err < bestErr) {
+						bestErr = err;
+						bestIdx = i;
+					}
+				}
+			}
+			if (bestIdx >= 0) {
+				claimedOwnContact[bestIdx] = true;
 			}
 		}
-		return false;
 	}
 
-	private boolean isLikelyOwnTorpedoPassive(Vec3 ownPos, double bearing, double rlWithBaf, boolean pingPulse) {
+	private void claimOwnTorpedoesPassive(
+		Vec3 ownPos, double ownHeading, double ownNlDb, List<SonarContact> passiveContacts) {
+		int limit = Math.min(passiveContacts.size(), claimedOwnContact.length);
+		for (int i = 0; i < limit; i++) {
+			claimedOwnContact[i] = false;
+		}
 		for (OwnTorpedoFlight f : ownFlights) {
 			double age = simTime - f.launchTime;
 			if (age < 0.0 || age > OWN_TORP_MAX_LIFE_SEC) {
 				continue;
 			}
-			if (pingPulse && age < 10.5) {
-				continue; // Our own torpedoes stay silent for at least the first ~12-14.5s after launch
-			}
 			double predDist = Math.max(30.0, Math.hypot(f.predX - ownPos.x(), f.predY - ownPos.y()));
-			if (predDist < 35.0 && age < 6.0) {
-				return true;
-			}
 			double searchRad = f.searchRadiusAt(simTime);
 			double predBrg = NavMath.bearingTo(ownPos.x(), ownPos.y(), f.predX, f.predY);
-			double brgErr = Math.abs(NavMath.angleDiff(predBrg, bearing));
 			double allowedAngle = age < 8.0 ? Math.toRadians(48.0)
 					: Math.min(Math.toRadians(54.0), Math.atan2(searchRad + 170.0, predDist) + Math.toRadians(12.0));
-			if (brgErr > allowedAngle) {
-				continue;
-			}
-
-			// Compare received acoustic level against the closest plausible locus of our own downrange torpedo:
-			// Our torpedo pings 220 dB at 1 Hz for its entire 240s flight! Only reject own-torpedo match if
-			// received dB is way louder (> +6.5 dB, i.e., < 50% range) than our own torpedo could possibly be!
 			double minPossibleOwnDist = Math.max(45.0, predDist - searchRad - 180.0);
-			double freeSpaceTl = 20.0 * Math.log10(minPossibleOwnDist) + 0.001 * minPossibleOwnDist;
-			if (pingPulse) {
-				double maxExpectedOwnPingRl = 220.0 - freeSpaceTl + 6.5;
-				if (rlWithBaf <= maxExpectedOwnPingRl) {
-					return true;
+			double minFreeSpaceTl = 20.0 * Math.log10(minPossibleOwnDist) + 0.001 * minPossibleOwnDist;
+			double nomFreeSpaceTl = 20.0 * Math.log10(predDist) + 0.001 * predDist;
+
+			int bestIdx = -1;
+			double bestCost = Double.POSITIVE_INFINITY;
+			for (int i = 0; i < limit; i++) {
+				if (claimedOwnContact[i]) {
+					continue;
 				}
-			} else {
-				if (age < 15.0) {
-					return true;
+				SonarContact c = passiveContacts.get(i);
+				if (!isTorpedoContact(c) || (c.estimatedSpeed() >= 0.0 && c.estimatedSpeed() < 11.5)) {
+					continue;
 				}
-				double maxExpectedOwnScrewRl = 134.5 - freeSpaceTl + 5.0;
-				if (rlWithBaf <= maxExpectedOwnScrewRl && receivedDbTrend <= 0.16) {
-					return true;
+				boolean inBaffles = Math.abs(NavMath.angleDiff(ownHeading, c.bearing())) > Math.toRadians(130.0);
+				double rlWithBaf = c.signalExcess() + ownNlDb + (inBaffles ? 20.0 : 0.0);
+				boolean pingPulse = rlWithBaf > 142.0 || c.signalExcess() > 80.0;
+				if (pingPulse && age < 4.2) {
+					continue;
 				}
+				if (predDist < 35.0 && age < 6.0 && !pingPulse) {
+					bestIdx = i;
+					break;
+				}
+				double brgErr = Math.abs(NavMath.angleDiff(predBrg, c.bearing()));
+				if (brgErr > allowedAngle) {
+					continue;
+				}
+				boolean plausible;
+				double expectedRl;
+				if (pingPulse) {
+					plausible = rlWithBaf <= (220.0 - minFreeSpaceTl + 6.5);
+					expectedRl = 220.0 - nomFreeSpaceTl;
+				} else {
+					plausible = age < 15.0 || (rlWithBaf <= (134.5 - minFreeSpaceTl + 5.0) && receivedDbTrend <= 0.16);
+					expectedRl = 134.0 - nomFreeSpaceTl;
+				}
+				if (plausible) {
+					double cost = Math.abs(rlWithBaf - expectedRl) + Math.toDegrees(brgErr) * 0.45;
+					if (cost < bestCost) {
+						bestCost = cost;
+						bestIdx = i;
+					}
+				}
+			}
+			if (bestIdx >= 0) {
+				claimedOwnContact[bestIdx] = true;
 			}
 		}
-		return false;
 	}
 
 	private void removeClosestOwnFlight(double ex, double ey) {
