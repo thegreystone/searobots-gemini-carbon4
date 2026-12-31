@@ -30,7 +30,7 @@ final class TargetTracker {
 	private static final double VELOCITY_DECAY = 0.004; // gentle reversion when unobserved
 	private static final double PASSIVE_BEARING_UPDATE_INTERVAL = 1.6; // seconds (decorrelate 20s noise)
 	private static final double PASSIVE_RANGE_UPDATE_INTERVAL = 3.5; // seconds
-	private static final double TRACK_EXPIRE_SECONDS = 95.0;
+	private static final double TRACK_EXPIRE_SECONDS = 135.0;
 
 	private final TerrainMap terrain;
 	private final BattleArea battleArea;
@@ -43,6 +43,10 @@ final class TargetTracker {
 	private double vx;
 	private double vy;
 	private final double[] p = new double[16];
+	private final double[] scratchAp = new double[16];
+	private final double[] scratchNextP = new double[16];
+	private final double[] scratchH = new double[4];
+	private final double[] scratchK = new double[4];
 
 	// Vertical state
 	private double z = -190.0;
@@ -85,8 +89,8 @@ final class TargetTracker {
 	}
 
 	void step(
-		double dt, Vec3 ownPos, int hpDropThisTick, List<SonarContact> passiveContacts,
-		List<SonarContact> activeReturns, List<ExplosionEvent> explosions) {
+		double dt, Vec3 ownPos, double ownHeading, double ownNlDb, int hpDropThisTick,
+		List<SonarContact> passiveContacts, List<SonarContact> activeReturns, List<ExplosionEvent> explosions) {
 		simTime += dt;
 
 		// 1. Time propagation of EKF state
@@ -156,23 +160,42 @@ final class TargetTracker {
 				latestMeasuredSpeed = bestPassive.estimatedSpeed();
 			}
 
-			// Detect enemy active sonar ping (220 dB source level produces huge passive SE > 90 dB)
-			boolean enemyPingSpike = bestPassive.signalExcess() > 88.0;
+			// Detect enemy active sonar ping (220 dB source level produces raw RL > 124 dB even when our own
+			// self-noise is 72 dB at 8 m/s or across a thermocline, whereas sub screw noise is < 105 dB RL!)
+			boolean inBaffles = Math.abs(NavMath.angleDiff(ownHeading, bestPassive.bearing())) > Math.toRadians(130.0);
+			double rawRl = bestPassive.signalExcess() + ownNlDb + (inBaffles ? 20.0 : 0.0);
+			boolean enemyPingSpike = rawRl > 124.0 || bestPassive.signalExcess() > 54.0;
 			if (enemyPingSpike) {
 				lastEnemyPingTime = simTime;
 			}
 
-			// If we have no position fix yet, initialize a tentative EKF hypothesis once range is plausible,
-			// or even on a bearing-only contact using an acoustic/arena prior with wide radial variance!
+			// Physical upper bound on enemy range from one-way 220 dB ping transmission loss:
+			// TL = 220 - rawRl >= 20*log10(R) + 0.001*R (thermoclines/ridges only INCREASE TL, so R <= rMaxPing!)
+			double pingFreeSpaceMaxR = enemyPingSpike
+					? solveOneWayFreeSpaceRange(Math.max(44.0, 220.0 - rawRl + 4.5)) : Double.NaN;
+
+			// If we have no position fix yet, initialize a tentative EKF hypothesis once range is plausible
 			if (!hasPositionFix) {
-				initializeFromPassive(ownPos, bestPassive);
+				initializeFromPassive(ownPos, bestPassive, pingFreeSpaceMaxR);
 			} else {
-				// Bearing update: immediate on enemy ping spike (0.3 deg precision!), else throttled
-				if (enemyPingSpike
-						|| (simTime - lastPassiveBearingUpdateTime) >= PASSIVE_BEARING_UPDATE_INTERVAL) {
-					double sigmaB = enemyPingSpike ? Math.toRadians(0.5) : latestBearingSigma * 1.35;
+				// Bearing update: fast on enemy ping spike, throttled otherwise
+				double minBrgInterval = enemyPingSpike ? 0.55 : PASSIVE_BEARING_UPDATE_INTERVAL;
+				if ((simTime - lastPassiveBearingUpdateTime) >= minBrgInterval) {
+					double sigmaB = enemyPingSpike ? Math.toRadians(1.0)
+							: Math.max(Math.toRadians(1.2), latestBearingSigma * 1.35);
 					ekfUpdateBearing(ownPos.x(), ownPos.y(), bestPassive.bearing(), sigmaB);
 					lastPassiveBearingUpdateTime = simTime;
+				}
+
+				// If enemy pinged and our stale EKF range is way beyond the physical free-space upper bound
+				// (e.g., radial head-on charge in sol-6-1-g04), pull EKF range inward immediately!
+				if (enemyPingSpike && Double.isFinite(pingFreeSpaceMaxR) && (simTime - lastHardFixTime) > 13.0) {
+					double curDist = Math.hypot(x - ownPos.x(), y - ownPos.y());
+					if (curDist > pingFreeSpaceMaxR * 1.14) {
+						double estPingR = Math.max(250.0, pingFreeSpaceMaxR * 0.85);
+						ekfUpdateRange(ownPos.x(), ownPos.y(), estPingR, Math.max(220.0, estPingR * 0.24));
+						lastRangedFixTime = simTime;
+					}
 				}
 
 				// Passive TMA range update: only when TMA has real geometry and reasonable uncertainty
@@ -261,9 +284,13 @@ final class TargetTracker {
 			}
 		}
 
-		if (!hasPositionFix) {
-			double initVx = 0.0;
-			double initVy = 0.0;
+		double innovDist = hasPositionFix ? Math.hypot(fx - x, fy - y) : 0.0;
+		boolean staleOrDiverged = hasPositionFix
+				&& (innovDist > Math.max(360.0, 3.5 * posSigma) || positionSigma() > 1200.0);
+
+		if (!hasPositionFix || staleOrDiverged) {
+			double initVx = hasPositionFix ? vx * 0.5 : 0.0;
+			double initVy = hasPositionFix ? vy * 0.5 : 0.0;
 			if (Double.isFinite(obsVx)) {
 				initVx = obsVx;
 				initVy = obsVy;
@@ -272,7 +299,7 @@ final class TargetTracker {
 				initVx = spd * Math.sin(repHeading);
 				initVy = spd * Math.cos(repHeading);
 			}
-			initEkf(fx, fy, initVx, initVy, posSigma, Double.isFinite(obsVx) ? 2.2 : 6.0);
+			initEkf(fx, fy, initVx, initVy, posSigma, Double.isFinite(obsVx) ? 2.2 : 5.5);
 		} else {
 			ekfUpdatePosition(fx, fy, posSigma);
 			if (Double.isFinite(obsVx)) {
@@ -301,13 +328,38 @@ final class TargetTracker {
 		constrainToNavigableWater();
 	}
 
-	private void initializeFromPassive(Vec3 ownPos, SonarContact c) {
+	private static double solveOneWayFreeSpaceRange(double targetTlDb) {
+		double lo = 120.0;
+		double hi = 11000.0;
+		for (int i = 0; i < 18; i++) {
+			double mid = 0.5 * (lo + hi);
+			double tl = 20.0 * Math.log10(mid) + 0.001 * mid;
+			if (tl < targetTlDb) {
+				lo = mid;
+			} else {
+				hi = mid;
+			}
+		}
+		return 0.5 * (lo + hi);
+	}
+
+	private void initializeFromPassive(Vec3 ownPos, SonarContact c, double pingFreeSpaceMaxR) {
 		boolean usableRange = c.range() > 80.0 && Double.isFinite(c.rangeUncertainty())
 				&& c.rangeUncertainty() < Double.MAX_VALUE && c.solutionQuality() >= 0.18;
-		if (!usableRange) {
+		double r;
+		double sigmaPos;
+		if (usableRange) {
+			r = Math.clamp(c.range(), 180.0, 9500.0);
+			if (Double.isFinite(pingFreeSpaceMaxR) && r > pingFreeSpaceMaxR * 1.15) {
+				r = Math.clamp(pingFreeSpaceMaxR * 0.82, 250.0, 8500.0);
+			}
+			sigmaPos = Math.clamp(c.rangeUncertainty(), 200.0, 2600.0);
+		} else if (Double.isFinite(pingFreeSpaceMaxR)) {
+			r = Math.clamp(pingFreeSpaceMaxR * 0.78, 400.0, 6800.0);
+			sigmaPos = Math.clamp(r * 0.34, 350.0, 1800.0);
+		} else {
 			return;
 		}
-		double r = Math.clamp(c.range(), 180.0, 9500.0);
 		double ix = ownPos.x() + r * Math.sin(c.bearing());
 		double iy = ownPos.y() + r * Math.cos(c.bearing());
 		double[] clamped = NavMath.clampInsideBattleArea(battleArea, ix, iy, 120.0);
@@ -318,7 +370,6 @@ final class TargetTracker {
 			ivx = spd * Math.sin(c.estimatedHeading());
 			ivy = spd * Math.cos(c.estimatedHeading());
 		}
-		double sigmaPos = Math.clamp(c.rangeUncertainty(), 200.0, 2600.0);
 		initEkf(clamped[0], clamped[1], ivx, ivy, sigmaPos, 6.5);
 		lastRangedFixTime = simTime;
 		lastPassiveRangeUpdateTime = simTime;
@@ -383,6 +434,7 @@ final class TargetTracker {
 		p[13] = p[7];
 		p[14] = p[11];
 		p[15] = Math.min(85.0, p[15] + qAcc * dt2);
+		enforceSpdCovariance();
 	}
 
 	private void ekfUpdatePosition(double mx, double my, double sigma) {
@@ -434,7 +486,8 @@ final class TargetTracker {
 		double ph2 = p[8] * h0 + p[9] * h1 + p[10] * h2 + p[11] * h3;
 		double ph3 = p[12] * h0 + p[13] * h1 + p[14] * h2 + p[15] * h3;
 
-		double s = h0 * ph0 + h1 * ph1 + h2 * ph2 + h3 * ph3 + Math.max(1e-6, measVar);
+		double rVar = Math.max(1e-6, measVar);
+		double s = h0 * ph0 + h1 * ph1 + h2 * ph2 + h3 * ph3 + rVar;
 		if (!Double.isFinite(s) || s <= 0.0) {
 			return;
 		}
@@ -449,22 +502,67 @@ final class TargetTracker {
 		vx += k2 * innovation;
 		vy += k3 * innovation;
 
-		// Joseph-stabilized / symmetric covariance update P <- P - K (PH)^T
-		double[] k = {k0, k1, k2, k3};
-		double[] ph = {ph0, ph1, ph2, ph3};
+		// True 4x4 Joseph-stabilized SPD covariance update: P <- (I - K H) P (I - K H)^T + K R K^T
+		scratchH[0] = h0;
+		scratchH[1] = h1;
+		scratchH[2] = h2;
+		scratchH[3] = h3;
+		scratchK[0] = k0;
+		scratchK[1] = k1;
+		scratchK[2] = k2;
+		scratchK[3] = k3;
 		for (int r = 0; r < 4; r++) {
-			for (int c = r; c < 4; c++) {
-				double updated = p[r * 4 + c] - k[r] * ph[c];
-				if (r == c) {
-					updated = Math.max(r < 2 ? 25.0 : 0.05, updated);
+			for (int c = 0; c < 4; c++) {
+				double sum = 0.0;
+				for (int m = 0; m < 4; m++) {
+					double aRm = (r == m ? 1.0 : 0.0) - scratchK[r] * scratchH[m];
+					sum += aRm * p[m * 4 + c];
 				}
-				p[r * 4 + c] = updated;
-				p[c * 4 + r] = updated;
+				scratchAp[r * 4 + c] = sum;
 			}
 		}
+		for (int r = 0; r < 4; r++) {
+			for (int c = r; c < 4; c++) {
+				double sum = 0.0;
+				for (int m = 0; m < 4; m++) {
+					double aCm = (c == m ? 1.0 : 0.0) - scratchK[c] * scratchH[m];
+					sum += scratchAp[r * 4 + m] * aCm;
+				}
+				double val = sum + scratchK[r] * scratchK[c] * rVar;
+				scratchNextP[r * 4 + c] = val;
+				scratchNextP[c * 4 + r] = val;
+			}
+		}
+		System.arraycopy(scratchNextP, 0, p, 0, 16);
+		enforceSpdCovariance();
 
 		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(vx) || !Double.isFinite(vy)) {
 			reset();
+		}
+	}
+
+	private void enforceSpdCovariance() {
+		for (int i = 0; i < 4; i++) {
+			double minDiag = i < 2 ? 25.0 : 0.05;
+			double maxDiag = i < 2 ? 1.6e7 : 85.0;
+			double d = p[i * 4 + i];
+			if (!Double.isFinite(d) || d < minDiag) {
+				p[i * 4 + i] = minDiag;
+			} else if (d > maxDiag) {
+				p[i * 4 + i] = maxDiag;
+			}
+		}
+		for (int r = 0; r < 4; r++) {
+			for (int c = r + 1; c < 4; c++) {
+				double avg = 0.5 * (p[r * 4 + c] + p[c * 4 + r]);
+				if (!Double.isFinite(avg)) {
+					avg = 0.0;
+				}
+				double bound = 0.94 * Math.sqrt(p[r * 4 + r] * p[c * 4 + c]);
+				double clamped = Math.clamp(avg, -bound, bound);
+				p[r * 4 + c] = clamped;
+				p[c * 4 + r] = clamped;
+			}
 		}
 	}
 
